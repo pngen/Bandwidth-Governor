@@ -12,6 +12,7 @@
 #include "bg/governor.hpp"
 #include "bg/backend.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <optional>
 #include <string>
@@ -165,6 +166,45 @@ int main() {
   MPCHECK(fc1.has_value() && fc1->state == FlowState::Running);
   MPCHECK(g.report_completion(fc.id, fc.attempt, fc.generation, WorkerBootId(0, 11), fc.byte_count));
   MPCHECK(g.accounting_at_zero());
+
+  // --- a lost worker connection gets its running flow retried ---------------
+  {
+    Governor g2(GovernorConfig{PolicyConfig{}, 77ULL, false});
+    g2.set_auto_clock(false);
+    g2.advance_ms(0.0);
+    g2.add_resource(res);
+    g2.add_path(p);
+    CoordinatorServer srv(g2);
+    MPCHECK(srv.listen(0));
+    srv.start();
+    TcpSocket worker;
+    MPCHECK(worker.connect_to("127.0.0.1", srv.port()));
+    payload::Register wreg;
+    wreg.worker = WorkerId(0, 2);
+    wreg.boot = WorkerBootId(0, 20);
+    wreg.inventory = {res};
+    MPCHECK(send_frame(worker, WireType::Register, payload::encode_register(wreg)));
+    auto ackf = recv_frame(worker);
+    MPCHECK(ackf.has_value() && ackf->type == WireType::RegisterAck);
+    FlowSpec fd = fa;
+    fd.id = FlowId(0, 20);
+    fd.attempt = AttemptId(0, 20);
+    fd.generation = fresh_generation<FlowGeneration>(21);
+    MPCHECK(g2.submit_flow(fd).admitted);
+    for (;;) {   // the scheduler dispatches it to the worker
+      auto x = g2.flow(fd.id);
+      if (x && x->state == FlowState::Running && x->assigned_worker) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    worker.close();   // the worker goes away
+    for (;;) {   // the coordinator retries the flow under a fresh attempt
+      auto x = g2.flow(fd.id);
+      if (x && x->spec.attempt != fd.attempt) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    MPCHECK(!g2.report_completion(fd.id, fd.attempt, fd.generation, WorkerBootId(0, 20), fd.byte_count));
+    srv.stop();
+  }
 
   std::printf("MP PASS: authority proof over real wire codec + authoritative state machine succeeded\n");
   return g_fail == 0 ? 0 : 1;

@@ -307,6 +307,7 @@ void CoordinatorServer::handle_connection(ConnPtr conn) {
     std::lock_guard<std::mutex> wlk(conn->write_mutex);
     send_frame(s, type, payload);
   };
+  std::unordered_map<WorkerId, WorkerBootId> registered_here;  // incarnations registered on this connection
   while (running_) {
     std::optional<DecodedFrame> opt;
     try {
@@ -323,6 +324,7 @@ void CoordinatorServer::handle_connection(ConnPtr conn) {
           auto reg = payload::decode_register(body.data(), body.size());
           gov_.register_worker(WorkerRegistration{reg.worker, reg.boot, reg.inventory,
                                                   reg.protocol, reg.backend});
+          registered_here[reg.worker] = reg.boot;
           {
             std::lock_guard<std::mutex> lk(workers_mutex_);
             workers_.erase(reg.worker);
@@ -409,11 +411,21 @@ void CoordinatorServer::handle_connection(ConnPtr conn) {
     }
   }
   // On disconnect, unregister this connection from the worker map if it is ours.
+  std::vector<WorkerId> lost;
   {
     std::lock_guard<std::mutex> lk(workers_mutex_);
     for (auto it = workers_.begin(); it != workers_.end();) {
-      if (it->second == conn) it = workers_.erase(it);
+      if (it->second == conn) { lost.push_back(it->first); it = workers_.erase(it); }
       else ++it;
+    }
+  }
+  // A worker whose connection is gone is lost: its running flows are retried
+  // elsewhere (not when the coordinator itself is stopping). Only the
+  // incarnation registered here is deregistered; a restarted one stays.
+  if (running_) {
+    for (const WorkerId& w : lost) {
+      auto rit = registered_here.find(w);
+      if (rit != registered_here.end()) gov_.deregister_worker(w, rit->second);
     }
   }
 }

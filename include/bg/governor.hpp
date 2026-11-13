@@ -156,6 +156,8 @@ class Governor {
   // --- distributed authority ---
   WorkerId register_worker(const WorkerRegistration& reg);
   void deregister_worker(const WorkerId& w);
+  // Deregisters only while `boot` is still the worker's registered incarnation.
+  void deregister_worker(const WorkerId& w, const WorkerBootId& boot);
   CoordinatorId coordinator() const;
   CoordinatorEpoch epoch() const;
   CapacityGeneration capacity_generation() const;

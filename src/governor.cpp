@@ -292,6 +292,58 @@ struct Governor::Impl {
     if (next) rsv.state = *next;
   }
 
+  // Retry a running flow under fresh authority: its reservation is released
+  // exactly once, a new AttemptId, generation and reservation (bound to `boot`)
+  // are minted, and the flow is re-queued for dispatch. Caller holds the lock.
+  void roll_flow(FlowRT& f, std::optional<WorkerId> worker, const WorkerBootId& boot, std::string why) {
+    if (f.reservation) release_reservation_internal(*f.reservation);
+    f.retries++;
+    f.spec.attempt = gen.next<AttemptId>();
+    f.spec.generation = next_generation(f.spec.generation);
+    f.assigned_worker = worker;
+    f.assigned_boot = boot;
+    f.bytes_done = 0;
+    f.last_error = std::move(why);
+    auto pit = paths.find(f.spec.path);
+    if (pit != paths.end()) {
+      Reservation rsv;
+      rsv.id = gen.next<ReservationId>();
+      rsv.flow = f.spec.id;
+      rsv.attempt = f.spec.attempt;
+      rsv.flow_generation = f.spec.generation;
+      rsv.path = f.spec.path;
+      rsv.epoch = epoch;
+      rsv.worker_boot = boot;
+      rsv.capacity_generation = capacity_generation;
+      rsv.state = ReservationState::Active;
+      double grant = std::max(f.granted, f.spec.requested_min.value());
+      if (grant <= 0.0) grant = f.spec.requested_preferred.value();
+      for (const PathHop& hop : pit->second.hops) {
+        ResourceAllocation al;
+        al.resource = hop.resource;
+        al.allocated = Capacity::make(grant);
+        rsv.allocations.push_back(al);
+      }
+      reservations[rsv.id] = rsv;
+      f.reservation = rsv.id;
+      f.granted = grant;
+    }
+    set_flow_state(f, FlowState::Reserved);
+  }
+
+  // Worker loss: the worker is no longer alive and every flow running on it is
+  // retried under a fresh attempt, so nothing the lost incarnation still sends
+  // can complete it. Caller holds the lock.
+  void lose_worker(const WorkerId& wn) {
+    auto it = workers.find(wn);
+    if (it != workers.end()) it->second.alive = false;
+    for (auto& [fid, f] : flows) {
+      (void)fid;
+      if (f.state == FlowState::Running && f.assigned_worker && *f.assigned_worker == wn)
+        roll_flow(f, std::nullopt, WorkerBootId{}, "worker lost; retry with new attempt");
+    }
+  }
+
   // Pick an alive worker that backs any hop of the path (prefers the bottleneck).
   std::unordered_map<WorkerId, WorkerRT>::iterator pick_worker_for_path(const PathId& pid) {
     auto pit = paths.find(pid);
@@ -1116,39 +1168,7 @@ WorkerId Governor::register_worker(const WorkerRegistration& reg) {
       if (f.state != FlowState::Running || !f.assigned_worker ||
           *f.assigned_worker != reg.worker)
         continue;
-      if (f.reservation) g.release_reservation_internal(*f.reservation);
-      f.retries++;
-      f.spec.attempt = g.gen.next<AttemptId>();
-      f.spec.generation = next_generation(f.spec.generation);
-      f.assigned_worker = reg.worker;
-      f.assigned_boot = reg.boot;
-      f.bytes_done = 0;
-      f.last_error = "worker restarted; retry with new attempt";
-      auto pit = g.paths.find(f.spec.path);
-      if (pit != g.paths.end()) {
-        Reservation rsv;
-        rsv.id = g.gen.next<ReservationId>();
-        rsv.flow = f.spec.id;
-        rsv.attempt = f.spec.attempt;
-        rsv.flow_generation = f.spec.generation;
-        rsv.path = f.spec.path;
-        rsv.epoch = g.epoch;
-        rsv.worker_boot = reg.boot;
-        rsv.capacity_generation = g.capacity_generation;
-        rsv.state = ReservationState::Active;
-        double grant = std::max(f.granted, f.spec.requested_min.value());
-        if (grant <= 0.0) grant = f.spec.requested_preferred.value();
-        for (const PathHop& hop : pit->second.hops) {
-          ResourceAllocation al;
-          al.resource = hop.resource;
-          al.allocated = Capacity::make(grant);
-          rsv.allocations.push_back(al);
-        }
-        g.reservations[rsv.id] = rsv;
-        f.reservation = rsv.id;
-        f.granted = grant;
-      }
-      g.set_flow_state(f, FlowState::Reserved);
+      g.roll_flow(f, reg.worker, reg.boot, "worker restarted; retry with new attempt");
     }
   }
   g.recompute_governed();
@@ -1157,17 +1177,17 @@ WorkerId Governor::register_worker(const WorkerRegistration& reg) {
 
 void Governor::deregister_worker(const WorkerId& wn) {
   std::lock_guard<std::mutex> lk(impl_->mutex);
+  // Running flows of the lost worker are re-dispatched under a fresh attempt by
+  // the next tick (clearing only their worker binding left the lost
+  // incarnation able to complete them, and they were never dispatched again).
+  impl_->lose_worker(wn);
+}
+
+void Governor::deregister_worker(const WorkerId& wn, const WorkerBootId& boot) {
+  std::lock_guard<std::mutex> lk(impl_->mutex);
   auto it = impl_->workers.find(wn);
-  if (it != impl_->workers.end()) it->second.alive = false;
-  // Invalidate any running flows assigned to the lost worker so they are
-  // re-dispatched (with a fresh attempt on the restarted boot) by the next tick.
-  for (auto& [fid, f] : impl_->flows) {
-    (void)fid;
-    if (f.state == FlowState::Running && f.assigned_worker && *f.assigned_worker == wn) {
-      f.assigned_worker.reset();
-      f.last_error = "worker lost";
-    }
-  }
+  if (it == impl_->workers.end() || it->second.boot != boot) return;  // a newer incarnation owns it
+  impl_->lose_worker(wn);
 }
 
 bool Governor::report_progress(const FlowId& flow, const AttemptId& attempt,
