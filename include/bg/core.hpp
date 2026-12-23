@@ -137,7 +137,9 @@ class Capacity {
   }
 
   Capacity& operator+=(const Capacity& other) {
-    set_value(value_ + other.value_);
+    // A sum above the bound stays at the bound instead of falling to zero.
+    const double sum = value_ + other.value_;
+    set_value(sum > kMaxRate ? kMaxRate : sum);
     return *this;
   }
   Capacity& operator-=(const Capacity& other) {

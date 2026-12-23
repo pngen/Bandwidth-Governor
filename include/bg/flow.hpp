@@ -89,6 +89,8 @@ struct FlowSpec {
 
 // Advisory validation: returns a human-readable problem or nullopt if the
 // spec is structurally sound (capacity ordering, bounded byte count, etc.).
+inline constexpr std::size_t kMaxNameBytes = 1u << 20;  // also the limit of the persisted format
+
 std::optional<std::string> validate_flow_spec(const FlowSpec& f) noexcept;
 
 }  // namespace bg

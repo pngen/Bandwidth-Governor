@@ -4,6 +4,7 @@
 #include "bg/wire.hpp"
 
 #include <cstring>
+#include <limits>
 
 namespace bg {
 
@@ -93,6 +94,19 @@ DecodedFrame decode_frame(const uint8_t* data, size_t n) {
 namespace payload {
 
 namespace {
+// An enum value from the network is checked here: stored unchecked it would end up in the persisted
+// state, which could then never be loaded again.
+template <typename E>
+E r_enum(BinarySource& s, uint32_t last) {
+  const uint32_t v = s.u32();
+  if (v > last) throw value_error("wire field out of range");
+  return static_cast<E>(v);
+}
+uint32_t r_count(BinarySource& s) {
+  const uint32_t n = s.u32();
+  if (n > s.remaining()) throw value_error("wire list is longer than its frame");
+  return n;
+}
 void w_res(BinarySink& s, const ResourceSpec& r) {
   s.id(r.id);
   s.u32(static_cast<uint32_t>(r.class_));
@@ -106,10 +120,10 @@ void w_res(BinarySink& s, const ResourceSpec& r) {
 ResourceSpec r_res(BinarySource& s) {
   ResourceSpec r;
   r.id = s.id<ResourceId>();
-  r.class_ = static_cast<ResourceClass>(s.u32());
+  r.class_ = r_enum<ResourceClass>(s, 7);
   r.source = s.str();
   r.destination = s.str();
-  r.direction = static_cast<Directionality>(s.u32());
+  r.direction = r_enum<Directionality>(s, 1);
   r.nominal = Capacity::make(s.f64());
   r.generation = s.id<CapacityGeneration>();
   r.enabled = s.u8() != 0;
@@ -147,9 +161,12 @@ FlowSpec r_spec(BinarySource& s) {
   f.destination = s.str();
   f.path = s.id<PathId>();
   f.byte_count = s.u64();
-  f.direction = static_cast<Directionality>(s.u32());
-  f.priority = static_cast<int>(s.i64());
-  f.latency_class = static_cast<LatencyClass>(s.u32());
+  f.direction = r_enum<Directionality>(s, 1);
+  const int64_t priority = s.i64();
+  if (priority < std::numeric_limits<int>::min() || priority > std::numeric_limits<int>::max())
+    throw value_error("wire field out of range");
+  f.priority = static_cast<int>(priority);
+  f.latency_class = r_enum<LatencyClass>(s, 2);
   f.deadline_seconds = s.f64();
   f.requested_min = s.capacity();
   f.requested_preferred = s.capacity();
@@ -481,7 +498,7 @@ std::vector<uint8_t> encode_resource_snapshot(const std::vector<ResourceSnapshot
 }
 std::vector<ResourceSnapshot> decode_resource_snapshot(const uint8_t* p, size_t n) {
   BinarySource s(p, n);
-  uint32_t cnt = s.u32();
+  uint32_t cnt = r_count(s);
   std::vector<ResourceSnapshot> v;
   v.reserve(cnt);
   for (uint32_t i = 0; i < cnt; ++i) {
@@ -537,7 +554,7 @@ std::vector<uint8_t> encode_flow_snapshot(const std::vector<FlowSnapshot>& v) {
 }
 std::vector<FlowSnapshot> decode_flow_snapshot(const uint8_t* p, size_t n) {
   BinarySource s(p, n);
-  uint32_t cnt = s.u32();
+  uint32_t cnt = r_count(s);
   std::vector<FlowSnapshot> v;
   v.reserve(cnt);
   for (uint32_t i = 0; i < cnt; ++i) {
@@ -570,7 +587,7 @@ std::vector<uint8_t> encode_reservation_snapshot(const std::vector<Reservation>&
 }
 std::vector<Reservation> decode_reservation_snapshot(const uint8_t* p, size_t n) {
   BinarySource s(p, n);
-  uint32_t cnt = s.u32();
+  uint32_t cnt = r_count(s);
   std::vector<Reservation> v;
   v.reserve(cnt);
   for (uint32_t i = 0; i < cnt; ++i) v.push_back(r_reservation(s));

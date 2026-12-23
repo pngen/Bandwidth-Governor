@@ -115,4 +115,11 @@ std::vector<uint8_t> encode_snapshot(const GovernorSnapshot& snap);
 // on any corruption, truncation, or version mismatch.
 GovernorSnapshot decode_snapshot(const uint8_t* data, size_t n);
 
+// Replaces a file as a whole: the bytes are on the disk before the new file takes the name of the
+// old one, so a crash leaves one of the two. Throws bg::error and keeps the old file on failure.
+void write_file_atomic(const std::string& path, const std::vector<uint8_t>& bytes);
+
+// Reads a whole file, also while another process is replacing it.
+std::vector<uint8_t> read_file(const std::string& path);
+
 }  // namespace bg

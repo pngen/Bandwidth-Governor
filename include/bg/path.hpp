@@ -32,6 +32,8 @@ struct Path {
 };
 
 // Result of bounded path analysis.
+inline constexpr std::size_t kMaxPathHops = 256;  // also the limit of the persisted format
+
 struct PathAnalysis {
   PathId path;
   std::optional<ResourceId> bottleneck;  // nullopt => no bottleneck (empty path)

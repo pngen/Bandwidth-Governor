@@ -4,8 +4,28 @@
 #include "bg/persist.hpp"
 #include "bg/governor.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <set>
+#include <thread>
 #include <unordered_set>
 
 namespace bg {
@@ -183,7 +203,14 @@ enum : uint8_t {
   KResourceState = 9,
 };
 
+// What the decoder refuses is not written either: such a file could never be loaded again.
+uint32_t list_size(std::size_t n) {
+  if (n > kMaxList) throw value_error("too many entries to persist");
+  return static_cast<uint32_t>(n);
+}
+
 void write_section(BinarySink& out, uint8_t tag, const std::vector<uint8_t>& body) {
+  if (body.size() > kMaxPayload) throw value_error("state too large to persist");
   out.u8(tag);
   out.u32(static_cast<uint32_t>(body.size()));
   out.bytes(body.data(), body.size());
@@ -546,47 +573,48 @@ std::vector<uint8_t> encode_snapshot(const GovernorSnapshot& snap) {
   }
   {  // resources
     BinarySink body;
-    body.u32(static_cast<uint32_t>(snap.resources.size()));
+    body.u32(list_size(snap.resources.size()));
     for (const ResourceSpec& r : snap.resources) write_resource_spec(body, r);
     write_section(payload, KResources, body.data());
   }
   {  // paths
     BinarySink body;
-    body.u32(static_cast<uint32_t>(snap.paths.size()));
+    body.u32(list_size(snap.paths.size()));
     for (const Path& p : snap.paths) write_path(body, p);
     write_section(payload, KPaths, body.data());
   }
   {  // flows
     BinarySink body;
-    body.u32(static_cast<uint32_t>(snap.flows.size()));
+    body.u32(list_size(snap.flows.size()));
     for (const FlowSnapshot& f : snap.flows) write_flow_snapshot(body, f);
     write_section(payload, KFlows, body.data());
   }
   {  // reservations
     BinarySink body;
-    body.u32(static_cast<uint32_t>(snap.reservations.size()));
+    body.u32(list_size(snap.reservations.size()));
     for (const Reservation& r : snap.reservations) write_reservation(body, r);
     write_section(payload, KReservations, body.data());
   }
   {  // tenants
     BinarySink body;
-    body.u32(static_cast<uint32_t>(snap.tenants.size()));
+    body.u32(list_size(snap.tenants.size()));
     for (const auto& [tid, t] : snap.tenants) { (void)tid; write_tenant_acc(body, t); }
     write_section(payload, KTenants, body.data());
   }
   {  // workloads
     BinarySink body;
-    body.u32(static_cast<uint32_t>(snap.workloads.size()));
+    body.u32(list_size(snap.workloads.size()));
     for (const auto& [wid, w] : snap.workloads) { (void)wid; write_workload_acc(body, w); }
     write_section(payload, KWorkloads, body.data());
   }
   {  // resource state
     BinarySink body;
-    body.u32(static_cast<uint32_t>(snap.resource_state.size()));
+    body.u32(list_size(snap.resource_state.size()));
     for (const auto& [rid, r] : snap.resource_state) { (void)rid; write_resource_snapshot(body, r); }
     write_section(payload, KResourceState, body.data());
   }
 
+  if (payload.size() > kMaxPayload) throw value_error("state too large to persist");
   BinarySink env;
   env.bytes(reinterpret_cast<const uint8_t*>(kEnvelopeMagic.data()), kEnvelopeMagic.size());
   env.u32(kFormatVersion);
@@ -606,6 +634,7 @@ GovernorSnapshot decode_snapshot(const uint8_t* data, size_t n) {
   if (version != kFormatVersion) throw value_error("incompatible state version");
   uint64_t payload_len = s.u64();
   if (payload_len > kMaxPayload) throw value_error("payload length exceeds bound");
+  if (payload_len > s.remaining()) throw value_error("truncated binary stream");
   std::vector<uint8_t> payload(payload_len);
   s.bytes(payload.data(), payload_len);
   uint32_t stored_crc = s.u32();
@@ -700,7 +729,7 @@ GovernorSnapshot decode_snapshot(const uint8_t* data, size_t n) {
         if (count > kMaxList) throw value_error("tenant count exceeds bound");
         for (uint32_t i = 0; i < count; ++i) {
           TenantAccounting t = read_tenant_acc(sub);
-          snap.tenants[t.tenant] = t;
+          if (!snap.tenants.emplace(t.tenant, t).second) throw value_error("duplicate tenant id");
         }
         present[KTenants] = true;
         break;
@@ -710,7 +739,7 @@ GovernorSnapshot decode_snapshot(const uint8_t* data, size_t n) {
         if (count > kMaxList) throw value_error("workload count exceeds bound");
         for (uint32_t i = 0; i < count; ++i) {
           WorkloadAccounting w = read_workload_acc(sub);
-          snap.workloads[w.workload] = w;
+          if (!snap.workloads.emplace(w.workload, w).second) throw value_error("duplicate workload id");
         }
         present[KWorkloads] = true;
         break;
@@ -720,7 +749,7 @@ GovernorSnapshot decode_snapshot(const uint8_t* data, size_t n) {
         if (count > kMaxList) throw value_error("resource state count exceeds bound");
         for (uint32_t i = 0; i < count; ++i) {
           ResourceSnapshot r = read_resource_snapshot(sub);
-          snap.resource_state[r.id] = r;
+          if (!snap.resource_state.emplace(r.id, r).second) throw value_error("duplicate resource state");
         }
         present[KResourceState] = true;
         break;
@@ -734,6 +763,87 @@ GovernorSnapshot decode_snapshot(const uint8_t* data, size_t n) {
     if (!present[tag]) throw value_error("missing required section");
   }
   return snap;
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+namespace {
+constexpr int kFileTries = 100;  // a scanner or reader holds a file open for a moment
+void file_pause() { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+
+// Unique per process and call, so two writers never share a temporary file.
+std::string temp_name(const std::string& path) {
+  static std::atomic<uint64_t> n{0};
+#ifdef _WIN32
+  const auto pid = static_cast<unsigned long long>(::GetCurrentProcessId());
+#else
+  const auto pid = static_cast<unsigned long long>(::getpid());
+#endif
+  return path + ".tmp-" + std::to_string(pid) + "-" + std::to_string(n.fetch_add(1));
+}
+}  // namespace
+
+void write_file_atomic(const std::string& path, const std::vector<uint8_t>& bytes) {
+  const std::string tmp = temp_name(path);
+  bool ok = true;
+#ifdef _WIN32
+  const std::wstring to = std::filesystem::path(path).wstring();
+  const std::wstring from = std::filesystem::path(tmp).wstring();
+  HANDLE h = ::CreateFileW(from.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) throw error("could not open state file for write: " + path);
+  for (std::size_t off = 0; ok && off < bytes.size();) {
+    DWORD put = 0;
+    const DWORD want = static_cast<DWORD>(std::min<std::size_t>(bytes.size() - off, 1u << 20));
+    ok = ::WriteFile(h, bytes.data() + off, want, &put, nullptr) != 0 && put != 0;
+    off += put;
+  }
+  ok = ok && ::FlushFileBuffers(h) != 0;
+  ok = ::CloseHandle(h) != 0 && ok;
+  if (ok) {
+    for (int i = 0;; ++i) {
+      ok = ::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+      const DWORD why = ok ? 0 : ::GetLastError();
+      if (ok || i >= kFileTries || (why != ERROR_ACCESS_DENIED && why != ERROR_SHARING_VIOLATION)) break;
+      file_pause();
+    }
+  }
+  if (!ok) ::DeleteFileW(from.c_str());
+#else
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (fd < 0) throw error("could not open state file for write: " + path);
+  for (std::size_t off = 0; ok && off < bytes.size();) {
+    const ssize_t put = ::write(fd, bytes.data() + off, bytes.size() - off);
+    if (put < 0 && errno == EINTR) continue;
+    ok = put > 0;
+    if (ok) off += static_cast<std::size_t>(put);
+  }
+  ok = ok && ::fsync(fd) == 0;
+  ok = ::close(fd) == 0 && ok;
+  ok = ok && std::rename(tmp.c_str(), path.c_str()) == 0;
+  if (!ok) {
+    ::unlink(tmp.c_str());
+  } else {
+    const std::string dir = std::filesystem::path(path).parent_path().string();
+    const int d = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY);  // makes the rename durable
+    if (d >= 0) {
+      ::fsync(d);
+      ::close(d);
+    }
+  }
+#endif
+  if (!ok) throw error("failed to replace state file: " + path);
+}
+
+std::vector<uint8_t> read_file(const std::string& path) {
+  for (int i = 0; i < kFileTries; ++i) {
+    std::ifstream f(path, std::ios::binary);
+    if (f) return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) && !ec) break;
+    file_pause();
+  }
+  throw error("could not open state file for read: " + path);
 }
 
 }  // namespace bg

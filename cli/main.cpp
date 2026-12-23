@@ -129,9 +129,8 @@ void build_demo(Governor& g, const std::string& scenario) {
   }
   g.tick();
 }
-}  // namespace
 
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
   if (argc < 2) { std::fprintf(stderr, "%s", kUsage); return 2; }
   std::string cmd = argv[1];
   bool json = false;
@@ -139,7 +138,11 @@ int main(int argc, char** argv) {
 
   if (cmd == "serve") {
     uint16_t port = 0;
-    for (int i = 2; i < argc; ++i) { if (std::string(argv[i]) == "--port" && i + 1 < argc) port = static_cast<uint16_t>(std::stoul(argv[i + 1])); }
+    for (int i = 2; i < argc; ++i) { if (std::string(argv[i]) == "--port" && i + 1 < argc) {
+      const unsigned long value = std::stoul(argv[i + 1]);
+      if (value > 65535) { std::fprintf(stderr, "port out of range\n"); return 2; }
+      port = static_cast<uint16_t>(value);
+    } }
     if (port == 0) { std::fprintf(stderr, "serve requires --port N\n"); return 2; }
     Governor g(GovernorConfig{});
     // Pre-register resources and paths so client submitters can target them.
@@ -191,7 +194,7 @@ int main(int argc, char** argv) {
   // Other commands operate on a fresh governor (or one loaded from state).
   Governor g(GovernorConfig{PolicyConfig{}, 777ULL, false});
   g.set_auto_clock(false);
-  { for (int i = 0; i < argc; ++i) { if (std::string(argv[i]) == "--state" && i + 1 < argc) { try { g.load_file(argv[i + 1]); } catch (...) {} } } }
+  { for (int i = 0; i < argc; ++i) { if (std::string(argv[i]) == "--state" && i + 1 < argc) g.load_file(argv[i + 1]); } }
 
   if (cmd == "resources") {
     auto rs = g.list_resources();
@@ -349,4 +352,14 @@ int main(int argc, char** argv) {
 
   std::fprintf(stderr, "%s", kUsage);
   return 2;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    return run(argc, argv);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 1;
+  }
 }

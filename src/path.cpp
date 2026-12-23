@@ -11,6 +11,7 @@ std::optional<std::string> validate_path(const Path& p) noexcept {
   if (p.id.is_null()) return "path id is null";
   if (p.path_generation.is_null()) return "path generation is null";
   if (p.hops.empty()) return "path must contain at least one hop";
+  if (p.hops.size() > kMaxPathHops) return "path has too many hops";
   std::vector<ResourceId> seen;
   for (const PathHop& hop : p.hops) {
     if (hop.resource.is_null()) return "path hop has null resource id";

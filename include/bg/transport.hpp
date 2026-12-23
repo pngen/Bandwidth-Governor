@@ -20,6 +20,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace bg {
@@ -36,14 +37,17 @@ class TcpSocket {
 
   bool valid() const noexcept;
   bool connect_to(const std::string& host, uint16_t port);
-  bool bind_listen(uint16_t port);
+  // An empty host listens on every interface.
+  bool bind_listen(uint16_t port, const std::string& host = {});
+  bool readable(int wait_ms) const;    // data, a connection or the end of the peer is waiting
+  bool set_send_timeout(int ms);
   bool accept_one(TcpSocket& out);
   bool send_all(const uint8_t* data, size_t n);
   bool recv_exact(uint8_t* data, size_t n);
   void close() noexcept;
   bool set_no_delay();
   bool shutdown_send();
-  bool shutdown_both();
+  bool shutdown_both();                // also ends a recv or send that another thread is blocked in
   uint16_t local_port() const;
 
  private:
@@ -63,10 +67,10 @@ class CoordinatorServer {
   explicit CoordinatorServer(Governor& gov);
   ~CoordinatorServer();
   // Bind and listen; returns false on failure. Does not accept yet.
-  bool listen(uint16_t port);
+  bool listen(uint16_t port, const std::string& host = {});
   void start();
-  void stop();
-  void join();
+  void stop();   // ends every connection; returns when all threads have ended
+  void join();   // waits until another thread calls stop
   uint16_t port() const;
 
  private:
@@ -83,18 +87,30 @@ class CoordinatorServer {
   void accept_loop();
   void handle_connection(ConnPtr conn);
   void scheduler_loop();
-  void unregister_connection(WorkerId w);
+  void dispatch_flows();
+  static void send_or_drop(Conn& conn, WireType type, const std::vector<uint8_t>& payload);
+
+  // What a worker was last told about a flow, and over which connection.
+  struct Dispatched {
+    ConnPtr conn;
+    AttemptId attempt;
+    FlowGeneration fgen;
+    WorkerBootId boot;
+    double grant = 0.0;
+    bool paused = false;  // preempted; dispatched again as a whole when it goes on
+  };
 
   Governor& gov_;
   TcpSocket listen_;
   std::atomic<bool> running_{false};
   std::thread accept_thread_;
   std::thread scheduler_thread_;
-  std::vector<std::thread> conn_threads_;
+  std::vector<std::pair<std::thread, ConnPtr>> conn_threads_;
+  std::mutex stop_mutex_;
   std::mutex conn_mutex_;
   std::unordered_map<WorkerId, ConnPtr> workers_;  // live worker connections
   std::mutex workers_mutex_;
-  std::unordered_map<FlowId, AttemptId> dispatched_;  // last-dispatched attempt per flow
+  std::unordered_map<FlowId, Dispatched> dispatched_;  // used by the scheduler thread only
   uint16_t port_ = 0;
 };
 

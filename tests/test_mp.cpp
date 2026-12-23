@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <thread>
@@ -27,14 +28,17 @@ int g_fail = 0;
   do { if (!(cond)) { std::printf("MPCHECK FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); ++g_fail; } } while (0)
 }  // namespace
 
-int main() {
+// The program of the worker is passed by ctest; without it the part with a real process is skipped.
+int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   net_init();
 
   // --- wire codec round-trip over a real loopback TCP pair -----------------
   {
     TcpSocket server;
-    MPCHECK(server.bind_listen(0));
+    MPCHECK(server.bind_listen(0, "127.0.0.1"));
+    TcpSocket second;
+    MPCHECK(!second.bind_listen(server.local_port(), "127.0.0.1"));  // a port has one owner
     uint16_t port = server.local_port();
     TcpSocket client;
     TcpSocket accepted;
@@ -175,7 +179,7 @@ int main() {
     g2.add_resource(res);
     g2.add_path(p);
     CoordinatorServer srv(g2);
-    MPCHECK(srv.listen(0));
+    MPCHECK(srv.listen(0, "127.0.0.1"));
     srv.start();
     TcpSocket worker;
     MPCHECK(worker.connect_to("127.0.0.1", srv.port()));
@@ -206,6 +210,84 @@ int main() {
     srv.stop();
   }
 
-  std::printf("MP PASS: authority proof over real wire codec + authoritative state machine succeeded\n");
+  // --- a flow waits for its worker, follows its rate, and ends with a cancel; stop always returns
+  {
+    Governor g3(GovernorConfig{.id_salt = 55});
+    g3.add_resource(res);
+    g3.add_path(p);
+    CoordinatorServer srv(g3);
+    MPCHECK(srv.listen(0, "127.0.0.1"));
+    srv.start();
+    TcpSocket idle;  // connected and silent: stop has to end this connection as well
+    MPCHECK(idle.connect_to("127.0.0.1", srv.port()));
+    FlowSpec fe = fa;
+    fe.id = FlowId(0, 30);
+    fe.attempt = AttemptId(0, 30);
+    fe.requested_min = Capacity::make(100.0e6);
+    MPCHECK(g3.submit_flow(fe).admitted);
+    while (g3.flow(fe.id)->state != FlowState::Running) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    TcpSocket worker;
+    MPCHECK(worker.connect_to("127.0.0.1", srv.port()));
+    payload::Register wreg;
+    wreg.worker = WorkerId(0, 3);
+    wreg.boot = WorkerBootId(0, 30);
+    wreg.inventory = {res};
+    MPCHECK(send_frame(worker, WireType::Register, payload::encode_register(wreg)));
+    auto next = [&](WireType want) {
+      auto x = recv_frame(worker);
+      const bool ok = x.has_value() && x->type == want;
+      if (!ok) std::printf("wanted %s, got %s\n", wire_type_name(want), x ? wire_type_name(x->type) : "nothing");
+      MPCHECK(ok);
+      return x ? x->payload : std::vector<uint8_t>{};
+    };
+    next(WireType::RegisterAck);  // before any flow
+    auto body = next(WireType::FlowDispatch);
+    auto run = payload::decode_dispatch(body.data(), body.size());
+    MPCHECK(run.flow.id == fe.id && run.boot == wreg.boot && run.grant.value() == 200.0e6);
+    g3.add_resource([&] { auto slow = res; slow.nominal = Capacity::make(50.0e6); return slow; }());
+    body = next(WireType::FlowGrant);  // throttled: the worker has to slow down
+    MPCHECK(payload::decode_grant(body.data(), body.size()).grant.value() == 50.0e6);
+    g3.set_resource_enabled(res.id, false);
+    body = next(WireType::FlowGrant);  // preempted: the worker pauses
+    MPCHECK(payload::decode_grant(body.data(), body.size()).grant.value() == 0.0);
+    g3.add_resource(res);
+    body = next(WireType::FlowDispatch);
+    MPCHECK(payload::decode_dispatch(body.data(), body.size()).attempt == fe.attempt);
+    MPCHECK(g3.cancel_flow(fe.id, "test"));
+    body = next(WireType::FlowCancel);
+    MPCHECK(payload::decode_grant(body.data(), body.size()).flow == fe.id);
+    srv.stop();
+    srv.stop();
+  }
+
+  // --- a real worker process: a slow flow completes, and the worker ends with its coordinator ----
+  if (argc > 1) {
+    Governor g4(GovernorConfig{.id_salt = 66});
+    g4.add_resource(res);
+    g4.add_path(p);
+    CoordinatorServer srv(g4);
+    MPCHECK(srv.listen(0, "127.0.0.1"));
+    srv.start();
+    FlowSpec ff = fa;
+    ff.id = FlowId(0, 40);
+    ff.attempt = AttemptId(0, 40);
+    ff.byte_count = 100;
+    ff.requested_preferred = ff.requested_max = Capacity::make(400.0);  // less than a byte per step
+    MPCHECK(g4.submit_flow(ff).admitted);
+    std::string cmd = "\"" + std::string(argv[1]) + "\" --coordinator 127.0.0.1:" + std::to_string(srv.port()) +
+                      " --worker-id 1 --boot 7 --backend synthetic";
+#ifdef _WIN32
+    cmd = "\"" + cmd + "\"";
+#endif
+    int code = 0;
+    std::thread process([&] { code = std::system(cmd.c_str()); });
+    while (g4.flow(ff.id)->state != FlowState::Completed) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    MPCHECK(g4.accounting_at_zero());
+    srv.stop();
+    process.join();
+    MPCHECK(code != 0);
+  }
+
+  if (g_fail == 0) std::printf("MP PASS: authority proof over real wire codec + authoritative state machine succeeded\n");
   return g_fail == 0 ? 0 : 1;
 }

@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 #endif
 
+#include <algorithm>
 #include <unordered_map>
 #include <vector>
 
@@ -24,14 +25,12 @@ class CudaBackend : public Backend {
   std::vector<ResourceSpec> inventory() const override { return {resource_}; }
 
   void submit(const FlowSpec& spec) override {
+    cancel(spec.id);  // an earlier attempt gives its buffers back
     Job j;
     j.total = spec.byte_count;
     j.done = 0;
-    if (cudaMallocHost(&j.host, static_cast<size_t>(j.total) + 1) == cudaSuccess) {
-      if (cudaMalloc(&j.device, static_cast<size_t>(j.total) + 1) == cudaSuccess) {
-        if (cudaStreamCreate(&j.stream) == cudaSuccess) j.alloc_ok = true;
-      }
-    }
+    j.size = static_cast<size_t>(std::min<uint64_t>(j.total, kMaxBuffer));
+    allocate(j);  // step tries again while the memory is not there
     jobs_[spec.id] = j;
   }
 
@@ -40,21 +39,25 @@ class CudaBackend : public Backend {
     if (it == jobs_.end()) return 0;
     Job& j = it->second;
     (void)window_ms;
-    if (!j.alloc_ok || j.done >= j.total) return 0;
-    uint64_t remaining = j.total - j.done;
-    uint64_t move = budget < remaining ? budget : remaining;
-    if (move == 0) return 0;
+    if (j.done >= j.total || (!j.alloc_ok && !allocate(j))) return 0;
+    const uint64_t move = std::min(budget, j.total - j.done);
     uint8_t* hp = static_cast<uint8_t*>(j.host);
     uint8_t* dp = static_cast<uint8_t*>(j.device);
     // real bounded host<->device movement, then a verified copy back.
-    cudaMemcpyAsync(dp + j.done, hp + j.done, static_cast<size_t>(move),
-                    cudaMemcpyHostToDevice, j.stream);
-    cudaMemcpyAsync(hp + j.done, dp + j.done, static_cast<size_t>(move),
-                    cudaMemcpyDeviceToHost, j.stream);
-    cudaStreamSynchronize(j.stream);
-    if (cudaGetLastError() != cudaSuccess) return 0;
-    j.done += move;
-    return move;
+    uint64_t moved = 0;
+    while (moved < move) {
+      const size_t at = static_cast<size_t>(j.done % j.size);
+      const size_t part = static_cast<size_t>(std::min<uint64_t>(move - moved, j.size - at));
+      if (cudaMemcpyAsync(dp + at, hp + at, part, cudaMemcpyHostToDevice, j.stream) != cudaSuccess ||
+          cudaMemcpyAsync(hp + at, dp + at, part, cudaMemcpyDeviceToHost, j.stream) != cudaSuccess ||
+          cudaStreamSynchronize(j.stream) != cudaSuccess) {
+        cudaGetLastError();  // reported here by the bytes that are missing, not by the next flow
+        break;
+      }
+      j.done += part;
+      moved += part;
+    }
+    return moved;
   }
 
   uint64_t completed(const FlowId& flow) const override {
@@ -90,11 +93,23 @@ class CudaBackend : public Backend {
   struct Job {
     uint64_t total = 0;
     uint64_t done = 0;
+    size_t size = 0;  // of the buffers; a longer flow passes through them in turns
     void* host = nullptr;
     void* device = nullptr;
     cudaStream_t stream = nullptr;
     bool alloc_ok = false;
   };
+  static constexpr uint64_t kMaxBuffer = 64ull << 20;
+  static bool allocate(Job& j) {
+    j.alloc_ok = cudaMallocHost(&j.host, j.size) == cudaSuccess &&
+                 cudaMalloc(&j.device, j.size) == cudaSuccess &&
+                 cudaStreamCreate(&j.stream) == cudaSuccess;
+    if (!j.alloc_ok) {
+      free_job(j);
+      cudaGetLastError();
+    }
+    return j.alloc_ok;
+  }
   static void free_job(Job& j) {
     if (j.stream) cudaStreamDestroy(j.stream);
     if (j.device) cudaFree(j.device);

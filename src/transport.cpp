@@ -11,10 +11,13 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 
@@ -100,16 +103,22 @@ bool TcpSocket::connect_to(const std::string& host, uint16_t port) {
   return ok;
 }
 
-bool TcpSocket::bind_listen(uint16_t port) {
+bool TcpSocket::bind_listen(uint16_t port, const std::string& host) {
   net_init();
-  rawhandle s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (s == kInvalid) return false;
-  int yes = 1;
-  ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = INADDR_ANY;
   addr.sin_port = htons(port);
+  if (!host.empty() && ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) return false;
+  rawhandle s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s == kInvalid) return false;
+  int yes = 1;
+#ifdef _WIN32
+  // On Windows SO_REUSEADDR lets a second process take a port that is in use.
+  ::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&yes), sizeof(yes));
+#else
+  ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+#endif
   if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
       ::listen(s, 16) != 0) {
 #ifdef _WIN32
@@ -121,6 +130,33 @@ bool TcpSocket::bind_listen(uint16_t port) {
   }
   handle_ = as_void(s);
   return true;
+}
+
+bool TcpSocket::readable(int wait_ms) const {
+  if (valid()) {
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(native(handle_), &set);
+    timeval tv{};
+    tv.tv_sec = wait_ms / 1000;
+    tv.tv_usec = (wait_ms % 1000) * 1000;
+    const int n = ::select(static_cast<int>(native(handle_)) + 1, &set, nullptr, nullptr, &tv);
+    if (n >= 0) return n > 0;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));  // an error must not make a loop spin
+  return false;
+}
+
+bool TcpSocket::set_send_timeout(int ms) {
+#ifdef _WIN32
+  const DWORD value = static_cast<DWORD>(ms);
+#else
+  timeval value{};
+  value.tv_sec = ms / 1000;
+  value.tv_usec = (ms % 1000) * 1000;
+#endif
+  return ::setsockopt(native(handle_), SOL_SOCKET, SO_SNDTIMEO,
+                      reinterpret_cast<const char*>(&value), sizeof(value)) == 0;
 }
 
 bool TcpSocket::accept_one(TcpSocket& out) {
@@ -149,7 +185,9 @@ bool TcpSocket::shutdown_send() {
 
 bool TcpSocket::shutdown_both() {
 #ifdef _WIN32
-  return ::shutdown(native(handle_), SD_BOTH) == 0;
+  const bool ok = ::shutdown(native(handle_), SD_BOTH) == 0;
+  ::CancelIoEx(reinterpret_cast<HANDLE>(native(handle_)), nullptr);
+  return ok;
 #else
   return ::shutdown(native(handle_), SHUT_RDWR) == 0;
 #endif
@@ -205,8 +243,13 @@ std::optional<DecodedFrame> recv_frame(TcpSocket& s) {
   if (magic != kWireMagic) throw value_error("bad wire magic on stream");
   if (ver != kWireVersion) throw value_error("bad wire version on stream");
   if (len > (1u << 28)) throw value_error("wire frame too large");
-  std::vector<uint8_t> payload(len);
-  if (!s.recv_exact(payload.data(), len)) return std::nullopt;
+  // The memory grows with the bytes that arrive, not with the length that a peer claims.
+  std::vector<uint8_t> payload;
+  while (payload.size() < len) {
+    const std::size_t have = payload.size();
+    payload.resize(have + std::min<std::size_t>(len - have, 1u << 20));
+    if (!s.recv_exact(payload.data() + have, payload.size() - have)) return std::nullopt;
+  }
   uint8_t crcb[4];
   if (!s.recv_exact(crcb, 4)) return std::nullopt;
   BinarySource cs(crcb, 4);
@@ -237,13 +280,18 @@ std::optional<DecodedFrame> recv_frame(TcpSocket& s) {
 struct CoordinatorServer::Conn {
   TcpSocket socket;
   std::mutex write_mutex;
+  std::atomic<bool> ended{false};  // its thread is about to return
 };
+
+namespace {
+constexpr int kSendTimeoutMs = 5000;  // a peer that stops reading is dropped after this
+}
 
 CoordinatorServer::CoordinatorServer(Governor& gov) : gov_(gov) {}
 CoordinatorServer::~CoordinatorServer() { stop(); }
 
-bool CoordinatorServer::listen(uint16_t port) {
-  bool ok = listen_.bind_listen(port);
+bool CoordinatorServer::listen(uint16_t port, const std::string& host) {
+  bool ok = listen_.bind_listen(port, host);
   if (ok) port_ = listen_.local_port();
   return ok;
 }
@@ -257,46 +305,65 @@ void CoordinatorServer::start() {
 }
 
 void CoordinatorServer::stop() {
-  if (!running_.exchange(false)) return;
+  running_.store(false);
+  std::lock_guard<std::mutex> stopping(stop_mutex_);  // a second caller returns when all is done
+  if (accept_thread_.joinable()) accept_thread_.join();  // polls running_; no connection comes after it
   listen_.close();
-  if (accept_thread_.joinable()) accept_thread_.join();
-  // signal scheduler loop to exit; it checks running_ each iteration.
-  if (scheduler_thread_.joinable()) scheduler_thread_.join();
-  // Unblock connection threads blocked in recv by shutting down their sockets
-  // (this is a shutdown race: a worker connection thread must be able to exit
-  // promptly instead of sitting in recv forever).
   {
-    std::lock_guard<std::mutex> lk(workers_mutex_);
-    for (auto& [wid, conn] : workers_) { (void)wid; conn->socket.shutdown_both(); }
+    // Every connection, also one that never registered a worker, may be blocked in recv or send.
+    std::lock_guard<std::mutex> lk(conn_mutex_);
+    for (auto& [thread, conn] : conn_threads_) { (void)thread; conn->socket.shutdown_both(); }
   }
+  if (scheduler_thread_.joinable()) scheduler_thread_.join();
   std::lock_guard<std::mutex> lk(conn_mutex_);
-  for (auto& t : conn_threads_) if (t.joinable()) t.join();
+  for (auto& [thread, conn] : conn_threads_) { (void)conn; thread.join(); }
   conn_threads_.clear();
 }
 
 void CoordinatorServer::join() {
-  if (accept_thread_.joinable()) accept_thread_.join();
-  if (scheduler_thread_.joinable()) scheduler_thread_.join();
-  std::lock_guard<std::mutex> lk(conn_mutex_);
-  for (auto& t : conn_threads_) if (t.joinable()) t.join();
-  conn_threads_.clear();
+  while (running_) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  stop();
 }
 
 void CoordinatorServer::accept_loop() {
   while (running_) {
-    auto conn = std::make_shared<Conn>();
-    if (!listen_.accept_one(conn->socket)) {
-      if (!running_) break;
-      continue;
+    {
+      std::lock_guard<std::mutex> lk(conn_mutex_);
+      for (auto it = conn_threads_.begin(); it != conn_threads_.end();) {
+        if (!it->second->ended) { ++it; continue; }
+        it->first.join();
+        it = conn_threads_.erase(it);
+      }
     }
-    std::lock_guard<std::mutex> lk(conn_mutex_);
-    conn_threads_.emplace_back([this, conn]() mutable { handle_connection(conn); });
+    if (!listen_.readable(50)) continue;
+    try {
+      auto conn = std::make_shared<Conn>();
+      if (!listen_.accept_one(conn->socket)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        continue;
+      }
+      conn->socket.set_send_timeout(kSendTimeoutMs);
+      std::lock_guard<std::mutex> lk(conn_mutex_);
+      conn_threads_.reserve(conn_threads_.size() + 1);
+      conn_threads_.emplace_back(std::thread([this, conn] {
+        try {
+          handle_connection(conn);
+        } catch (const std::exception&) {
+          conn->socket.shutdown_both();
+        }
+        conn->ended = true;
+      }), conn);
+    } catch (const std::exception&) {
+      // no thread or memory for it: the connection is closed and the server goes on
+    }
   }
 }
 
-void CoordinatorServer::unregister_connection(WorkerId w) {
-  std::lock_guard<std::mutex> lk(workers_mutex_);
-  workers_.erase(w);
+// A frame that could not be sent as a whole leaves the stream unusable: the connection ends, and its
+// thread then reports the worker as lost.
+void CoordinatorServer::send_or_drop(Conn& conn, WireType type, const std::vector<uint8_t>& payload) {
+  std::lock_guard<std::mutex> lk(conn.write_mutex);
+  if (!send_frame(conn.socket, type, payload)) conn.socket.shutdown_both();
 }
 
 void CoordinatorServer::handle_connection(ConnPtr conn) {
@@ -304,8 +371,7 @@ void CoordinatorServer::handle_connection(ConnPtr conn) {
   // Every write to this peer socket must be serialised with the scheduler
   // thread's writes, or the two frames interleave on the stream.
   auto send_on = [&](WireType type, const std::vector<uint8_t>& payload) {
-    std::lock_guard<std::mutex> wlk(conn->write_mutex);
-    send_frame(s, type, payload);
+    send_or_drop(*conn, type, payload);
   };
   std::unordered_map<WorkerId, WorkerBootId> registered_here;  // incarnations registered on this connection
   while (running_) {
@@ -322,20 +388,23 @@ void CoordinatorServer::handle_connection(ConnPtr conn) {
       switch (t) {
         case WireType::Register: {
           auto reg = payload::decode_register(body.data(), body.size());
-          gov_.register_worker(WorkerRegistration{reg.worker, reg.boot, reg.inventory,
-                                                  reg.protocol, reg.backend});
-          registered_here[reg.worker] = reg.boot;
-          {
-            std::lock_guard<std::mutex> lk(workers_mutex_);
-            workers_.erase(reg.worker);
-            workers_[reg.worker] = conn;  // this connection now owns the worker slot
-          }
           payload::RegisterAck ack;
           ack.ok = true;
           ack.coordinator = gov_.coordinator();
           ack.epoch = gov_.epoch();
           ack.generation = gov_.capacity_generation();
-          send_on(WireType::RegisterAck, payload::encode_register_ack(ack));
+          // The acknowledgement is the first frame the worker gets: the scheduler sees the
+          // connection only from here on and waits for the write mutex.
+          std::lock_guard<std::mutex> wlk(conn->write_mutex);
+          {
+            std::lock_guard<std::mutex> lk(workers_mutex_);
+            gov_.register_worker(WorkerRegistration{reg.worker, reg.boot, reg.inventory,
+                                                    reg.protocol, reg.backend});
+            registered_here[reg.worker] = reg.boot;
+            workers_[reg.worker] = conn;  // this connection now owns the worker slot
+          }
+          if (!send_frame(s, WireType::RegisterAck, payload::encode_register_ack(ack)))
+            s.shutdown_both();
           break;  // keep reading this worker's progress/completion on the same connection
         }
         case WireType::SubmitFlow: {
@@ -410,23 +479,16 @@ void CoordinatorServer::handle_connection(ConnPtr conn) {
       send_on(WireType::Ack, payload::encode_ack(ack));
     }
   }
-  // On disconnect, unregister this connection from the worker map if it is ours.
-  std::vector<WorkerId> lost;
-  {
-    std::lock_guard<std::mutex> lk(workers_mutex_);
-    for (auto it = workers_.begin(); it != workers_.end();) {
-      if (it->second == conn) { lost.push_back(it->first); it = workers_.erase(it); }
-      else ++it;
-    }
-  }
-  // A worker whose connection is gone is lost: its running flows are retried
-  // elsewhere (not when the coordinator itself is stopping). Only the
-  // incarnation registered here is deregistered; a restarted one stays.
-  if (running_) {
-    for (const WorkerId& w : lost) {
-      auto rit = registered_here.find(w);
-      if (rit != registered_here.end()) gov_.deregister_worker(w, rit->second);
-    }
+  // A worker whose connection is gone is lost: its flows are retried elsewhere (not when the
+  // coordinator itself is stopping). Only the incarnation registered here is deregistered; one
+  // that has registered over a newer connection stays.
+  s.shutdown_both();
+  std::lock_guard<std::mutex> lk(workers_mutex_);
+  for (const auto& [worker, boot] : registered_here) {
+    auto it = workers_.find(worker);
+    if (it != workers_.end() && it->second != conn) continue;
+    if (it != workers_.end()) workers_.erase(it);
+    if (running_) gov_.deregister_worker(worker, boot);
   }
 }
 
@@ -434,72 +496,64 @@ void CoordinatorServer::scheduler_loop() {
   while (running_) {
     try {
       gov_.tick();
-    } catch (...) {
-      // scheduler must never die
+      dispatch_flows();
+    } catch (const std::exception&) {
+      // a round that failed is tried again; the scheduler never ends before the server
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    // dispatch/grants to workers
-    auto flows = gov_.list_flows();
-    for (const FlowSnapshot& f : flows) {
-      if (f.state != FlowState::Running || !f.assigned_worker || !f.reservation) continue;
-      auto rsv = gov_.reservation(*f.reservation);
-      if (!rsv) continue;
-      // Take a reference to the connection (keeps the socket alive), then send
-      // OUTSIDE the worker-map lock so a blocking send cannot stall every other
-      // connection registration. The per-connection write mutex serialises with
-      // the connection thread's own writes so frames never interleave.
-      ConnPtr conn;
-      {
-        std::lock_guard<std::mutex> lk(workers_mutex_);
-        auto it = workers_.find(*f.assigned_worker);
-        if (it == workers_.end()) continue;
-        conn = it->second;
-      }
-      auto dit = dispatched_.find(f.spec.id);
-      bool need_dispatch = (dit == dispatched_.end()) || (dit->second != f.spec.attempt);
-      if (need_dispatch) {
-        payload::Dispatch d;
-        d.flow = f.spec;
-        d.attempt = f.spec.attempt;
-        d.fgen = f.spec.generation;
-        // The dispatch must carry the worker's CURRENT assigned boot, not the
-        // (possibly stale/null) reservation's worker_boot. submit_flow mints the
-        // reservation before a worker is assigned, so the reservation's
-        // worker_boot is null until a worker is bound; a null boot would make the
-        // worker's own reports be rejected as stale and the flow never progress.
-        d.boot = f.assigned_boot;
-        d.grant = f.granted;
-        d.reservation = *f.reservation;
-        {
-          std::lock_guard<std::mutex> wlk(conn->write_mutex);
-          send_frame(conn->socket, WireType::FlowDispatch, payload::encode_dispatch(d));
-        }
-        dispatched_[f.spec.id] = f.spec.attempt;
-      } else {
-        payload::Grant g;
-        g.flow = f.spec.id;
-        g.attempt = f.spec.attempt;
-        g.fgen = f.spec.generation;
-        g.boot = f.assigned_boot;
-        g.grant = f.granted;
-        {
-          std::lock_guard<std::mutex> wlk(conn->write_mutex);
-          send_frame(conn->socket, WireType::FlowGrant, payload::encode_grant(g));
-        }
-      }
+  }
+}
+
+// Tells the workers what changed: a flow to run, a new rate, a pause (rate 0) or a cancellation.
+void CoordinatorServer::dispatch_flows() {
+  std::unordered_set<FlowId> current;  // flows that a worker holds with good reason
+  auto cancel = [](const FlowId& id, const Dispatched& d) {
+    send_or_drop(*d.conn, WireType::FlowCancel,
+                 payload::encode_grant({id, d.attempt, d.fgen, d.boot, Capacity{}}));
+  };
+  for (const FlowSnapshot& f : gov_.list_flows()) {
+    const bool scheduled = f.state == FlowState::Running || f.state == FlowState::Throttled;
+    if ((!scheduled && f.state != FlowState::Preempted) || !f.assigned_worker) continue;
+    // Take a reference to the connection (keeps the socket alive), then send OUTSIDE the worker-map
+    // lock so a slow peer cannot stall every other connection.
+    ConnPtr conn;
+    {
+      std::lock_guard<std::mutex> lk(workers_mutex_);
+      auto it = workers_.find(*f.assigned_worker);
+      if (it == workers_.end()) continue;
+      conn = it->second;
     }
-    // clean dispatched_ set for flows no longer running
-    std::vector<FlowId> running_ids;
-    for (const FlowSnapshot& f : flows) {
-      if (f.state == FlowState::Running) running_ids.push_back(f.spec.id);
+    auto dit = dispatched_.find(f.spec.id);
+    const bool held = dit != dispatched_.end() && dit->second.attempt == f.spec.attempt && dit->second.conn == conn;
+    if (held && !(scheduled && dit->second.paused)) {
+      current.insert(f.spec.id);
+      dit->second.paused = !scheduled;
+      if (dit->second.grant == f.granted.value()) continue;
+      send_or_drop(*conn, WireType::FlowGrant,
+                   payload::encode_grant({f.spec.id, f.spec.attempt, f.spec.generation, f.assigned_boot, f.granted}));
+      dit->second.grant = f.granted.value();
+      continue;
     }
-    for (auto it = dispatched_.begin(); it != dispatched_.end();) {
-      if (std::find(running_ids.begin(), running_ids.end(), it->first) == running_ids.end()) {
-        it = dispatched_.erase(it);  // flow no longer running; allow re-dispatch later
-      } else {
-        ++it;
-      }
-    }
+    if (!scheduled || !f.reservation) continue;
+    if (dit != dispatched_.end() && !held) cancel(f.spec.id, dit->second);
+    // The dispatch carries the worker's CURRENT assigned boot; the worker's reports are checked
+    // against it.
+    payload::Dispatch d;
+    d.flow = f.spec;
+    d.attempt = f.spec.attempt;
+    d.fgen = f.spec.generation;
+    d.boot = f.assigned_boot;
+    d.grant = f.granted;
+    d.reservation = *f.reservation;
+    send_or_drop(*conn, WireType::FlowDispatch, payload::encode_dispatch(d));
+    dispatched_[f.spec.id] = {conn, f.spec.attempt, f.spec.generation, f.assigned_boot, f.granted.value()};
+    current.insert(f.spec.id);
+  }
+  // Whatever else a worker was given has ended, was cancelled or runs somewhere else.
+  for (auto it = dispatched_.begin(); it != dispatched_.end();) {
+    if (current.count(it->first)) { ++it; continue; }
+    cancel(it->first, it->second);
+    it = dispatched_.erase(it);
   }
 }
 

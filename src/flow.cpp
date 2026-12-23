@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "bg/flow.hpp"
 
+#include <cmath>
+
 namespace bg {
 
 const char* flow_state_name(FlowState s) noexcept {
@@ -90,7 +92,11 @@ std::optional<std::string> validate_flow_spec(const FlowSpec& f) noexcept {
     return "requested_preferred is below requested_min";
   if (f.requested_preferred.value() > f.requested_max.value())
     return "requested_preferred exceeds requested_max";
-  if (f.deadline_seconds < 0.0) return "deadline_seconds must be non-negative";
+  if (f.requested_preferred.is_zero()) return "requested_preferred must be positive";
+  if (!(f.deadline_seconds >= 0.0) || !std::isfinite(f.deadline_seconds))
+    return "deadline_seconds must be finite and non-negative";
+  if (f.source.size() > kMaxNameBytes || f.destination.size() > kMaxNameBytes)
+    return "source or destination is too long";
   return std::nullopt;
 }
 

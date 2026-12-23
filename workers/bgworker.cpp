@@ -31,6 +31,7 @@ struct Job {
   WorkerBootId boot;
   ReservationId reservation;
   Capacity grant;
+  double credit = 0.0;  // bytes earned but not moved yet, below one byte per step at low rates
 };
 
 std::string arg_value(int argc, char** argv, const std::string& name) {
@@ -54,7 +55,8 @@ T arg_id(int argc, char** argv, const std::string& name) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+namespace {
+int run(int argc, char** argv) {
   std::string coord = arg_value(argc, argv, "--coordinator");
   if (coord.empty()) {
     std::fprintf(stderr, "usage: bgworker --coordinator host:port --worker-id N --boot N --backend synthetic|cuda --nominal N\n");
@@ -71,7 +73,8 @@ int main(int argc, char** argv) {
   std::size_t colon = coord.find(':');
   if (colon != std::string::npos) {
     host = coord.substr(0, colon);
-    port = static_cast<uint16_t>(std::stoul(coord.substr(colon + 1)));
+    const unsigned long value = std::stoul(coord.substr(colon + 1));
+    port = value <= 65535 ? static_cast<uint16_t>(value) : 0;
   }
   if (port == 0) { std::fprintf(stderr, "bad coordinator port\n"); return 2; }
 
@@ -133,8 +136,10 @@ int main(int argc, char** argv) {
       std::lock_guard<std::mutex> lk(mu);
       inbox.push_back(std::move(*f));
     }
+    done.store(true);  // without its coordinator a worker has nothing left to do
   });
-
+  int code = 1;  // 0 only after a clean shutdown by the coordinator
+  try {
   auto last_pace = std::chrono::steady_clock::now();
   while (!done.load()) {
     std::vector<DecodedFrame> msgs;
@@ -152,18 +157,33 @@ int main(int argc, char** argv) {
         j.boot = d.boot;
         j.reservation = d.reservation;
         j.grant = d.grant;
-        be->submit(d.flow);
-        {
-          std::lock_guard<std::mutex> lk(mu);
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = jobs.find(d.flow.id);
+        const bool known = it != jobs.end() && it->second.attempt == d.attempt;
+        if (!known) {  // a known attempt goes on where it is
+          be->cancel(d.flow.id);
+          be->submit(d.flow);
           jobs[d.flow.id] = j;
-          grants[d.flow.id] = d.grant.value();
           accum[d.flow.id] = 0;
         }
+        grants[d.flow.id] = d.grant.value();
       } else if (m.type == WireType::FlowGrant) {
         auto g = payload::decode_grant(m.payload.data(), m.payload.size());
         std::lock_guard<std::mutex> lk(mu);
-        grants[g.flow] = g.grant.value();
-      } else if (m.type == WireType::FlowCancel || m.type == WireType::Shutdown) {
+        auto it = jobs.find(g.flow);
+        if (it != jobs.end() && it->second.attempt == g.attempt) grants[g.flow] = g.grant.value();
+      } else if (m.type == WireType::FlowCancel) {
+        auto g = payload::decode_grant(m.payload.data(), m.payload.size());
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = jobs.find(g.flow);
+        if (it != jobs.end() && it->second.attempt == g.attempt) {
+          be->cancel(g.flow);
+          jobs.erase(it);
+          grants.erase(g.flow);
+          accum.erase(g.flow);
+        }
+      } else if (m.type == WireType::Shutdown) {
+        code = 0;
         done.store(true);
       }
     }
@@ -179,7 +199,9 @@ int main(int argc, char** argv) {
         std::lock_guard<std::mutex> lk(mu);
         for (auto& [fid, j] : jobs) {
           double rate = grants[fid];
-          uint64_t budget = static_cast<uint64_t>(rate * delta_ms / 1000.0);
+          j.credit += rate * delta_ms / 1000.0;
+          uint64_t budget = static_cast<uint64_t>(j.credit);
+          j.credit -= static_cast<double>(budget);
           uint64_t moved = be->step(fid, budget, delta_ms);
           accum[fid] += moved;
           if (be->is_done(fid)) to_complete.push_back(fid);
@@ -228,10 +250,27 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
-  recv.detach();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "worker stopped: %s\n", e.what());
+    code = 1;
+  }
+  done.store(true);
+  sock.shutdown_both();  // ends the receiver, which uses the variables of this function
+  recv.join();
   {
     std::lock_guard<std::mutex> lk(mu);
     for (auto& [id, j] : jobs) { (void)id; (void)j; be->cancel(id); }
   }
-  return 0;
+  if (code != 0) std::fprintf(stderr, "connection to the coordinator ended\n");
+  return code;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    return run(argc, argv);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 2;
+  }
 }

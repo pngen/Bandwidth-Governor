@@ -41,7 +41,8 @@ AllocResult allocate_weighted(const std::vector<AllocEntry>& entries, double cap
   for (std::size_t i = 0; i < entries.size(); ++i) {
     const AllocEntry& e = entries[i];
     double w = e.weight;
-    if (!(w > 0.0) || !(w < kMaxRate)) w = 1.0;  // sanitise weight
+    if (!(w > 0.0)) w = 1.0;   // sanitise weight
+    if (w > kMaxRate) w = kMaxRate;  // a very high priority is the highest weight, not the lowest
     Slot s;
     s.index = i;
     s.weight = w;
